@@ -8,8 +8,12 @@ import { config } from "./config";
 
 let started = false;
 export function initTracing() {
-  if (started) return;
+  // Next.js loads this module once per route bundle in dev: a module-level flag alone let every copy
+  // register telemetry again, and each model and tool call was recorded once per copy (3× in traces).
+  const g = globalThis as { __hackathonTracingStarted?: boolean };
+  if (started || g.__hackathonTracingStarted) return;
   started = true;
+  g.__hackathonTracingStarted = true;
   if (!config.traceroot.enabled) return;
   TraceRoot.initialize({ instrumentModules: {} });
   // AI SDK model calls (prompt, tool calls, tokens, cost) become spans too.

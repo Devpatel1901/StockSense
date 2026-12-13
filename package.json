@@ -19,7 +19,9 @@
     "eval": "tsx --env-file-if-exists=.env scripts/eval.ts",
     "smol": "./smol/run.sh",
     "chat": "tsx --env-file-if-exists=.env scripts/chat.ts",
-    "photon:webhook": "tsx --env-file-if-exists=.env scripts/photon-webhook.ts"
+    "photon:webhook": "tsx --env-file-if-exists=.env scripts/photon-webhook.ts",
+    "restock": "tsx --env-file-if-exists=.env scripts/restock.ts",
+    "restock:eval": "tsx --env-file-if-exists=.env scripts/restock-eval.ts"
   },
   "dependencies": {
     "@ai-sdk/anthropic": "^4.0.120",

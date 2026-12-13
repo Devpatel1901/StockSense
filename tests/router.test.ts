@@ -205,3 +205,36 @@ describe("status with nothing in progress", () => {
     delete process.env.STORE_NAME;
   });
 });
+
+describe("restock from the buying pattern", () => {
+  it("recognises the usual, without a model call", async () => {
+    const { quickIntent } = await setup();
+    for (const t of ["restock", "the usual", "Order my usual", "what do I need?", "What's due"]) expect(quickIntent(t, undefined)).toBe("restock");
+    expect(quickIntent("usual brand of coffee", undefined)).toBeUndefined();
+  });
+
+  it("starts working out the usual order when nothing is in progress", async () => {
+    process.env.STORE_URL = "https://harbor.example";
+    process.env.STORE_NAME = "Harbor Store";
+    const t = await setup();
+    const startRestock = vi.fn(() => true);
+    const reply = await t.handleInboundText("the usual", "test", { classify: t.classify, startPhase: t.startPhase, startRestock });
+    expect(reply).toMatch(/^🧠 Checking your past orders at Harbor Store/);
+    expect(startRestock).toHaveBeenCalledTimes(1);
+    expect(t.classify).not.toHaveBeenCalled();
+    startRestock.mockReturnValue(false);
+    expect(await t.handleInboundText("restock", "test", { classify: t.classify, startPhase: t.startPhase, startRestock })).toMatch(/already working out/);
+    t.createOrder("coffee");
+    expect(await t.handleInboundText("restock", "test", { classify: t.classify, startPhase: t.startPhase, startRestock })).toMatch(/already have an order in progress/);
+    expect(startRestock).toHaveBeenCalledTimes(2);
+    delete process.env.STORE_URL;
+    delete process.env.STORE_NAME;
+  });
+
+  it("says so when no store has an order history page", async () => {
+    const t = await setup();
+    const startRestock = vi.fn(() => true);
+    expect(await t.handleInboundText("restock", "test", { classify: t.classify, startPhase: t.startPhase, startRestock })).toMatch(/don't know where your past orders are/);
+    expect(startRestock).not.toHaveBeenCalled();
+  });
+});

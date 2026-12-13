@@ -16,6 +16,7 @@ import { notify } from "../adapters/notify";
 import { watchUrl } from "../notte";
 import { shopTools } from "./tools";
 import { bestQuote, cartLines, cartMessage, compareMessage, getOrder, patchOrder, storeFor } from "./orders";
+import { recordRestockFeedback } from "./feedback";
 
 export type Phase = "build" | "edit" | "place";
 
@@ -66,6 +67,12 @@ function spec(order: Order, store: StoreConfig, phase: Phase): TaskSpec {
         `1. Open the cart first. If it has items from before, remove them all.`,
         `2. Find each item the user asked for and add it with the quantity they asked for (1 if they didn't say).`,
         `   Match the product and size they asked for. If they didn't say a size, choose the best value.`,
+        ...(order.restock
+          ? [
+              `   This is their regular restock: each item names the product they usually buy. Pick that exact product if ${store.name} sells it,`,
+              `   otherwise the closest match for the same need, and say which items you swapped in the cart notes.`,
+            ]
+          : []),
         `3. ${toReview.join("\n   ")}`,
         `4. On that page, observe it and call report_cart with exactly what it shows. Then finish there.`,
         account(store),
@@ -95,18 +102,32 @@ function spec(order: Order, store: StoreConfig, phase: Phase): TaskSpec {
       successCheck: "Does this page list the items and total of a cart or checkout (not an order confirmation)?",
     };
   const approved = order.approved!;
-  const total = `$${approved.total.toFixed(2)}`;
+  const money = (n: number) => `$${n.toFixed(2)}`;
+  const total = money(approved.total);
+  const cart = order.cart!;
+  // Many cart pages show only the items subtotal; shipping and tax appear at checkout. Without the subtotal,
+  // a run once compared the cart page with the full total, decided quantities were wrong, and changed a correct cart.
+  const subtotal = money(cart.subtotal ?? cart.lines.reduce((s, l) => s + l.lineTotal, 0));
+  const extras = [
+    cart.shipping !== undefined ? `shipping ${cart.shipping === 0 ? "free" : money(cart.shipping)}` : undefined,
+    cart.tax !== undefined ? `tax ${money(cart.tax)}` : undefined,
+  ].filter(Boolean);
   return {
     ...common,
     title: `Place the approved order at ${store.name} (${total})`,
     startUrl: `${store.url}/cart`,
     task: [
-      `The user approved this order at ${store.name}, total ${total}:`,
-      cartLines(order.cart!),
-      `1. Open the cart. If it is empty or differs from the approved items (the browser may have lost it), make it match exactly:`,
-      `   same products, sizes and quantities, found by searching ${store.url}. Change nothing else.`,
+      `The user approved this order at ${store.name}:`,
+      cartLines(cart),
+      `Items subtotal ${subtotal}${extras.length ? `, plus ${extras.join(" and ")}` : ""}. Order total ${total}.`,
+      `The cart page may show only the items subtotal (${subtotal}). Shipping and tax are added at checkout, so the total ${total} may only appear on the checkout review step.`,
+      `Never change quantities to make a page show ${total}.`,
+      `1. Open the cart. Compare each line (product, size, quantity) with the approved list above, and the cart's subtotal with ${subtotal}.`,
+      `   If they match, change nothing and go on to step 2.`,
+      `   Only if the cart is empty or a line differs (the browser may have lost it): fix just the lines that differ (same products, sizes and quantities,`,
+      `   found by searching ${store.url}), observe after each change, and stop changing as soon as every line matches.`,
       `2. Go to checkout. If it asks for delivery details, enter the ones below.`,
-      `3. On the step that shows the order total, check it is exactly ${total}. If it isn't, stop: finish with success=false and say what differs.`,
+      `3. On the checkout step that shows the order total with shipping and tax, check it is exactly ${total}. If it isn't, stop: finish with success=false and say what differs.`,
       `4. Continue to payment. If the payment step asks you to sign in (for example to a bank), use the test account below. Pick an account with enough balance.`,
       `5. Click the button that pays or places the order, once. It is only allowed for exactly ${total} to ${store.payee}.`,
       `6. On the confirmation page call report_order with what it shows, then finish.`,
@@ -163,6 +184,9 @@ export async function runPhase(orderId: string, phase: Phase, opts: RunOptions =
   if (!order) throw new Error(`Unknown order ${orderId}`);
   if (phase === "build") return build(order, opts);
   const store = storeFor(order);
+  // The human said yes to this cart: score the restock prediction against it (see lib/shop/feedback.ts).
+  if (phase === "place" && order.restock)
+    void recordRestockFeedback(order).catch((e) => console.error("[restock] feedback failed:", message(e)));
   const { run, ctx } = await runAt(order, store, phase, opts);
 
   // The human may have cancelled while the browser was working. Leave the order cancelled and say nothing more.

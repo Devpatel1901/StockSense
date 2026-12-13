@@ -64,6 +64,11 @@ export function bestQuote(quotes: Quote[]): Quote | undefined {
 }
 
 const money = (n: number) => `$${n.toFixed(2)}`;
+
+/** How to name an order in chat: what was asked for, or for a restock order, the needs it covers. */
+export function orderLabel(order: Order): string {
+  return order.restock ? `your usual (${order.restock.items.map((n) => n.need).join(", ")})` : `"${order.request}"`;
+}
 const short = (s: string, n = 140) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
 
 /** Every store's total side by side, then the picked cart to approve. Used when more than one store quoted. */
@@ -79,7 +84,7 @@ export function compareMessage(order: Order): string {
   });
   const others = quotes.filter((q) => q.storeId !== order.storeId && q.cart?.lines.length);
   return [
-    `🔎 Compared ${quotes.length} stores for "${order.request}":`,
+    `🔎 Compared ${quotes.length} stores for ${orderLabel(order)}:`,
     ...rows,
     "",
     cartMessage(order),
@@ -123,7 +128,7 @@ export function statusMessage(order: Order | undefined): string {
   if (!order) return idleMessage(undefined);
   switch (order.status) {
     case "building":
-      return `I'm building your cart for "${order.request}". I'll send it when it's ready.`;
+      return `I'm building your cart for ${orderLabel(order)}. I'll send it when it's ready.`;
     case "editing":
       return `I'm changing your cart ("${order.edits.at(-1)}"). I'll send the new version.`;
     case "review":

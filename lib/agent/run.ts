@@ -110,6 +110,8 @@ export async function runTask(spec: TaskSpec, opts: RunOptions = {}): Promise<Ta
 
   const done = read().runs.find((r) => r.id === run.id)!;
   if (announce) await notify(`${done.status === "succeeded" ? "Done" : "Failed"}: ${spec.title}. ${done.summary ?? done.error ?? ""}`);
+  // Send the run's spans to traceroot first: the learner reads the trace back from there.
+  await flushTraces();
   await learnFromRun(done, spec.task).catch((e) => console.error("[learn]", e instanceof Error ? e.message : e));
   await flushTraces();
   return { run: read().runs.find((r) => r.id === run.id)!, ctx: ctx ?? { runId: run.id, sessionId: "", elements: new Map() } };

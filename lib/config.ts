@@ -20,6 +20,8 @@ export type StoreConfig = {
   /** Scoring only, never given to the agent: GET <testApi>/state, POST <testApi>/reset, with x-test-token. */
   testApi?: string;
   testToken?: string;
+  /** The signed-in page that lists past orders. The buying pattern is learned from it (lib/shop/history.ts). */
+  historyUrl?: string;
 };
 
 // The stand-in store this app serves at /store (lib/standin). Notte's cloud browser reaches it only
@@ -61,6 +63,7 @@ function storeFromEnv(prefix: string): StoreConfig | undefined {
     password: env("PASSWORD") ?? process.env.STORE_PASSWORD ?? "",
     testApi: env("TEST_API")?.replace(/\/$/, ""),
     testToken: env("TEST_TOKEN"),
+    historyUrl: env("HISTORY_URL") ?? `${url}/account/orders`,
   };
 }
 const configuredStores = ["STORE", "STORE2", "STORE3"].map(storeFromEnv).filter((s): s is StoreConfig => Boolean(s));
@@ -125,6 +128,21 @@ export const config = {
     city: process.env.DELIVERY_CITY || "Bloomington",
     state: process.env.DELIVERY_STATE || "IN",
     zip: process.env.DELIVERY_ZIP || "47401",
+  },
+  // Learn the household's buying pattern from a store's past orders and build the usual cart (lib/shop/restock.ts).
+  restock: {
+    // The store whose order history is read: RESTOCK_STORE (a store id), else the first store with a history page.
+    storeId: process.env.RESTOCK_STORE || stores.find((s) => s.historyUrl)?.id,
+    // Once a day at RESTOCK_HOUR (server local time), start a restock order if the next one is due. RESTOCK_AUTO=0 turns it off.
+    auto: process.env.RESTOCK_AUTO !== "0",
+    hour: num(process.env.RESTOCK_HOUR, 9),
+    // "Due" = the usual next order date is at most this many days away.
+    dueWithinDays: num(process.env.RESTOCK_DUE_WITHIN_DAYS, 2),
+    // Recency-weighted share of recent orders a need must reach to go in the cart, or to be offered as "maybe".
+    include: num(process.env.RESTOCK_INCLUDE, 0.6),
+    maybe: num(process.env.RESTOCK_MAYBE, 0.4),
+    // Read the order history again when the saved copy is older than this.
+    historyMaxAgeHours: num(process.env.RESTOCK_HISTORY_MAX_AGE_HOURS, 24),
   },
   // Text the owner a watch-only Notte live-view link when each order run starts. LIVE_VIEW_LINKS=0 turns it off.
   liveViewLinks: process.env.LIVE_VIEW_LINKS !== "0",

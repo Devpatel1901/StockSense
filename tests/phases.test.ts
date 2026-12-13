@@ -124,6 +124,17 @@ describe("build phase", () => {
     // Only the live-view link from the start of the run: no cart after a cancel.
     expect(lastMessage(m)).toMatch(/^👀 Watch me shop/);
   });
+
+  it("asks for the usual products on a restock order, and names it by its needs", async () => {
+    const m = await load();
+    const o = m.createOrder("Restock the usual: paper towels (usually Harbor Paper Towels, 2 Rolls)");
+    const need = { need: "paper towels", score: 0.7, reason: "in 3 of your last 4 orders, last Dec 2", products: [{ name: "Harbor Paper Towels, 2 Rolls", qty: 1 }], lastBought: "2026-12-02" };
+    m.patchOrder(o.id, (x) => void (x.restock = { trigger: "chat", asOf: "2026-12-13", items: [need], maybe: [] }));
+    fake.next = { status: "succeeded", cart: cart(12.49) };
+    await m.runPhase(o.id, "build");
+    expect(fake.specs[0].task).toMatch(/regular restock: each item names the product they usually buy/);
+    expect(m.statusMessage({ ...m.getOrder(o.id)!, status: "building" })).toBe("I'm building your cart for your usual (paper towels). I'll send it when it's ready.");
+  });
 });
 
 describe("live view", () => {
@@ -192,6 +203,28 @@ describe("place phase", () => {
     expect(a).toMatchObject({ action: "place order", payee: "Corner Market", amountUsd: 12.49, status: "approved", decidedBy: "photon:+1555", used: true });
     expect(m.getOrder(o.id)).toMatchObject({ status: "placed", confirmation: "CM-12345" });
     expect(lastMessage(m)).toMatch(/Order placed at Corner Market, #CM-12345\. Total \$12\.49/);
+  });
+
+  it("tells the run the cart page may show only the subtotal, so a correct cart isn't changed", async () => {
+    const m = await load();
+    const o = m.createOrder("groceries");
+    const c = { ...cart(31.29), subtotal: 31.29, shipping: 6.99, tax: 2.58, total: 40.86 };
+    m.patchOrder(o.id, (x) => Object.assign(x, { status: "placing", cart: c, cartVersion: 1, approved: { version: 1, total: 40.86, by: "t", at: m.now() } }));
+    fake.next = { status: "failed", summary: "stopped" };
+    await m.runPhase(o.id, "place");
+    const task = fake.specs[0].task;
+    expect(task).toContain("Items subtotal $31.29, plus shipping $6.99 and tax $2.58. Order total $40.86.");
+    expect(task).toContain("The cart page may show only the items subtotal ($31.29)");
+    expect(task).toContain("Never change quantities to make a page show $40.86.");
+    expect(task).toMatch(/If they match, change nothing/);
+  });
+
+  it("works out the subtotal from the lines when the cart didn't report one", async () => {
+    const m = await load();
+    const o = await approvedOrder(m, 12.49);
+    fake.next = { status: "failed", summary: "stopped" };
+    await m.runPhase(o.id, "place");
+    expect(fake.specs[0].task).toContain("Items subtotal $12.49. Order total $12.49.");
   });
 
   it("does not count an order as placed if the approval was never used", async () => {

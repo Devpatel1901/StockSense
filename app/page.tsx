@@ -9,10 +9,63 @@ type State = {
   chores: Chore[];
   sites: { id: string; connectedAt?: string }[];
   runs: Run[];
-  lessons: { text: string }[];
+  lessons: { text: string; traceUrl?: string }[];
   messages: { channel: string; direction: string; text: string; mocked?: boolean }[];
   limits: { maxPerPaymentUsd: number; maxDailyUsd: number };
+  restock?: Restock;
 };
+type Need = { need: string; score: number; reason: string; products: { name: string; qty: number }[] };
+type Restock = {
+  store?: string;
+  auto: boolean;
+  hour: number;
+  fetchedAt?: string;
+  prediction?: { items: Need[]; maybe: Need[]; snoozed: string[]; cadenceDays?: number; lastOrder?: string; nextOrder?: string; due: boolean; orderCount: number };
+  feedback: { orderId: string; precision: number; recall: number; removed: string[]; added: string[] }[];
+};
+
+function UsualBuys({ r }: { r: Restock }) {
+  const p = r.prediction;
+  if (!p) return <p className="sub">No past orders read yet. Text “the usual” and the agent reads them from {r.store}.</p>;
+  const row = (n: Need, maybe = false) => (
+    <div key={n.need} className="row">
+      <span>
+        {n.need}
+        {maybe ? " · maybe" : ""} <span className="sub">{n.reason}</span>
+      </span>
+      <span className="mono">{n.score.toFixed(2)}</span>
+    </div>
+  );
+  return (
+    <div className="stack">
+      <p className="sub">
+        {p.orderCount} past orders{r.store ? ` at ${r.store}` : ""}
+        {p.cadenceDays ? ` · you shop every ~${Math.round(p.cadenceDays)} days` : ""}
+        {p.nextOrder ? ` · next order around ${p.nextOrder}${p.due ? " (due)" : ""}` : ""}
+        {` · daily check ${r.auto ? `on from ${r.hour}:00` : "off"}`}
+      </p>
+      <div className="card list">
+        {p.items.map((n) => row(n))}
+        {p.maybe.map((n) => row(n, true))}
+        {p.snoozed.length > 0 && <div className="sub">Skipped this time (you removed them): {p.snoozed.join(", ")}</div>}
+      </div>
+      {r.feedback.length > 0 && (
+        <div className="card list">
+          {r.feedback.map((f) => (
+            <div key={f.orderId} className="row">
+              <span>
+                {f.orderId}
+                {f.removed.length ? ` · removed ${f.removed.join(", ")}` : ""}
+                {f.added.length ? ` · added ${f.added.join(", ")}` : ""}
+              </span>
+              <span className="mono">P {f.precision.toFixed(2)} · R {f.recall.toFixed(2)}</span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
 
 const post = (url: string, body: unknown) =>
   fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) }).then((r) => r.json());
@@ -161,10 +214,29 @@ export default function Home() {
         <button onClick={start} disabled={busy || !choreId} style={{ width: "100%" }}>{busy ? "Starting…" : "Run chore"}</button>
       )}
 
+      {state.restock?.store && (
+        <>
+          <h2>Usual buys</h2>
+          <UsualBuys r={state.restock} />
+        </>
+      )}
+
       {state.lessons.length > 0 && (
         <>
           <h2>What it learned</h2>
-          <div className="card list">{state.lessons.map((l, i) => <div key={i}>{l.text}</div>)}</div>
+          <div className="card list">
+            {state.lessons.map((l, i) => (
+              <div key={i}>
+                {l.text}
+                {l.traceUrl && (
+                  <>
+                    {" "}
+                    <a href={l.traceUrl} target="_blank" rel="noreferrer">trace ↗</a>
+                  </>
+                )}
+              </div>
+            ))}
+          </div>
         </>
       )}
 

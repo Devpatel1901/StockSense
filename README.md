@@ -124,9 +124,37 @@ npm run chat                 # terminal 3: "2 bags of coffee and paper towels", 
 
 ngrok's free plan shows its own warning page to browsers, and the agent's browser would hit it on every run; cloudflared's quick tunnels don't.
 
+### The usual: carts from the buying pattern
+
+The agent can also work out what you need. It reads the past orders on the store's account page (Harbor Store: "Purchase history" at `/account/orders`) and learns what you buy regularly. Then it builds that cart through the same flow: every store, comparison, your changes, "yes".
+
+```
+"the usual" / "what do I need?"  ──► history run (only if the saved copy is >24h old) ──► predict ──► 🧠 what's due and why
+                                 ──► build run at every store ──► 🔎 comparison ──► your changes ──► "yes" ──► place run
+daily check (RESTOCK_HOUR)       ──► same, when the next order is due (RESTOCK_DUE_WITHIN_DAYS)
+```
+
+- **History** ([`lib/shop/history.ts`](lib/shop/history.ts)). A read-only browser run (`restock.history` trace) signs in if asked and opens the history page. It then calls `save_order_history`, which reads the whole page text itself and extracts orders with the model. It keeps only orders whose number, date and product names are really on the page. Orders this app placed are added too, except orders at the stand-in store (test runs).
+- **Needs** ([`lib/shop/needs.ts`](lib/shop/needs.ts)). Brands change from order to order, so each product is mapped once by the model to a need ("ClearDay Paper Towels, 6 Triple Rolls" → paper towels), with a flag for one-off purchases (lamps, pans, pillows never come back). The mapping is saved and reused.
+- **Pattern** ([`lib/shop/predict.ts`](lib/shop/predict.ts), plain code).
+  - **When:** the median gap between orders gives the next order date.
+  - **What:** each need's recency-weighted share of recent orders that had anything used up in them (order *k* back weighs 0.7^k). A need goes in the cart at ≥ `RESTOCK_INCLUDE` (0.6) and is offered as "maybe" at ≥ `RESTOCK_MAYBE` (0.4). The cart asks for the product bought last time, or the closest match at another store.
+  - **Result on the store's 10 built-in orders:** you shop every ~14 days. Bread, paper towels, onions, tomatoes, eggs and milk go in the cart; potatoes is "maybe"; oranges, tofu and the cookware are left out.
+- **Feedback** ([`lib/shop/feedback.ts`](lib/shop/feedback.ts)). When you say "yes", the predicted needs are compared with the cart you approved. Precision, recall, and what you removed or added go to the dashboard and to a `restock.feedback` trace in the order's traceroot session, next to `restock.predict`. A need you removed is left out of the next restock.
+- **Backtest.** `npm run restock:eval` hides each of the last 5 orders, predicts it from the ones before, and prints precision/recall by threshold and decay. Add `-- --fixture` to run it on the built-in orders without a browser or model.
+
+```bash
+npm run restock                 # read the history if needed, print what's due and why
+npm run restock -- --refresh    # read the history in the browser now
+npm run restock -- --build      # start the restock order too, as if you texted "the usual"
+npm run restock:eval            # backtest the prediction
+```
+
 | Piece | File |
 | --- | --- |
 | Order record and messages | [`lib/shop/orders.ts`](lib/shop/orders.ts) |
+| Order history, needs, pattern, feedback | [`lib/shop/history.ts`](lib/shop/history.ts), [`needs.ts`](lib/shop/needs.ts), [`predict.ts`](lib/shop/predict.ts), [`feedback.ts`](lib/shop/feedback.ts) |
+| "The usual" and the daily check | [`lib/shop/restock.ts`](lib/shop/restock.ts), [`scheduler.ts`](lib/shop/scheduler.ts), [`instrumentation.ts`](instrumentation.ts) |
 | Build / edit / place runs | [`lib/shop/phases.ts`](lib/shop/phases.ts) |
 | Router for every channel | [`lib/inbound.ts`](lib/inbound.ts) |
 | General run loop | `runTask` in [`lib/agent/run.ts`](lib/agent/run.ts) |
