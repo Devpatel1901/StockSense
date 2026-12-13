@@ -1,5 +1,6 @@
-// One chore run: Notte session on the user's profile -> LLM tool loop -> verify -> stop session -> learn.
-import { generateText, stepCountIs, hasToolCall } from "ai";
+// One agent run: Notte session on the user's profile -> LLM tool loop -> verify -> stop session -> learn.
+// runTask is the general loop; runChore runs one of lib/agent/chores.ts, and lib/shop/phases.ts runs restock orders.
+import { generateText, stepCountIs, hasToolCall, type ToolSet } from "ai";
 import { model } from "../llm";
 import { notte, ensureProfile, startAgentSession, stopSession } from "../notte";
 import { initTracing, observe, updateCurrentTrace, getCurrentTraceId, flushTraces } from "../tracing";
@@ -18,37 +19,78 @@ const SYSTEM = `You are a careful personal agent that does chores in a real brow
 
 export type RunOptions = { userId?: string; maxSteps?: number; onStart?: (run: Run) => void };
 
-export async function runChore(choreId: string, opts: RunOptions = {}): Promise<Run> {
+export type TaskSpec = {
+  /** Lessons are stored under this key, and it names the trace: a chore id, or "shop.<phase>". */
+  key: string;
+  /** Root span name in traceroot. Default `chore.<key>`. */
+  traceName?: string;
+  /** Groups several runs into one traceroot session, e.g. all phases of one order. Default: the run id. */
+  traceSession?: string;
+  title: string;
+  startUrl: string;
+  task: string;
+  /** Yes/no question Notte answers on the final page. The run only succeeds if it passes. */
+  successCheck: string;
+  system?: string;
+  orderId?: string;
+  /** Tools added to (or replacing) the standard browser tools. */
+  tools?: (ctx: ToolCtx) => ToolSet;
+  /** Standard tools this task must not have, e.g. request_approval when approval happened in chat. */
+  omitTools?: string[];
+  /** Runs after the run record exists and before the agent starts, e.g. to grant a pre-approval. */
+  prepare?: (run: Run, ctx: ToolCtx) => void;
+  /** Send the "Starting" and "Done/Failed" messages. Default true; order phases send their own. */
+  announce?: boolean;
+  /** Run on this separate Notte profile of the user (e.g. one per store). Default: the user's main profile. */
+  profileKey?: string;
+  /** Save cookies and localStorage back to the profile when the run ends. See startAgentSession. */
+  persist?: boolean;
+  /** Extra trace metadata, e.g. which store. */
+  metadata?: Record<string, string>;
+};
+
+export type TaskResult = { run: Run; ctx: ToolCtx };
+
+export async function runTask(spec: TaskSpec, opts: RunOptions = {}): Promise<TaskResult> {
   initTracing();
-  const chore = getChore(choreId);
   const userId = opts.userId ?? "me";
-  const profileId = await ensureProfile(userId);
-  const run: Run = { id: id("run"), userId, choreId, status: "running", steps: [], startedAt: now() };
+  const announce = spec.announce ?? true;
+  const profileId = await ensureProfile(userId, spec.profileKey);
+  const run: Run = { id: id("run"), userId, choreId: spec.key, orderId: spec.orderId, status: "running", steps: [], startedAt: now() };
   update((db) => void db.runs.push(run));
   const patch = (p: Partial<Run>) =>
     update((db) => Object.assign(db.runs.find((r) => r.id === run.id)!, p));
+  let ctx: ToolCtx | undefined;
 
-  await observe({ name: `chore.${choreId}`, type: "agent", userId, sessionId: run.id }, async () => {
+  await observe({ name: spec.traceName ?? `chore.${spec.key}`, type: "agent", userId, sessionId: spec.traceSession ?? run.id }, async () => {
     patch({ traceId: getCurrentTraceId() });
-    const { sessionId, viewerUrl } = await startAgentSession(profileId);
+    const { sessionId, viewerUrl } = await startAgentSession(profileId, spec.persist);
     patch({ sessionId, viewerUrl });
-    updateCurrentTrace({ tags: [choreId], metadata: { notteSessionId: sessionId, profileId } });
+    updateCurrentTrace({ tags: [spec.key], metadata: { notteSessionId: sessionId, profileId, runId: run.id, ...(spec.orderId ? { orderId: spec.orderId } : {}), ...spec.metadata } });
+    ctx = { runId: run.id, sessionId, elements: new Map() };
+    spec.prepare?.(read().runs.find((r) => r.id === run.id)!, ctx);
     opts.onStart?.(read().runs.find((r) => r.id === run.id)!);
-    await notify(`Starting "${chore.title}". Watch live: ${config.appUrl}`);
+    if (announce) await notify(`Starting "${spec.title}". Watch live: ${config.appUrl}`);
 
-    const ctx: ToolCtx = { runId: run.id, sessionId, elements: new Map() };
     try {
-      await notte().sessions.execute(sessionId, { type: "goto", url: chore.startUrl });
-      const lessons = lessonsFor(choreId);
+      await notte().sessions.execute(sessionId, { type: "goto", url: spec.startUrl });
+      const lessons = lessonsFor(spec.key);
+      const standard: ToolSet = buildTools(ctx);
+      for (const name of spec.omitTools ?? []) delete standard[name];
       const result = await generateText({
         model: model(),
-        system: SYSTEM + (lessons.length ? `\n\nLessons from your previous runs of this chore:\n- ${lessons.join("\n- ")}` : ""),
-        prompt: chore.task,
-        tools: buildTools(ctx),
+        // Lessons are hints from past traces. The task wins: a lesson that says otherwise is wrong.
+        system:
+          (spec.system ?? SYSTEM) +
+          (lessons.length
+            ? `\n\nLessons from your previous runs of this task (hints only; where one conflicts with the task, follow the task):\n- ${lessons.join("\n- ")}`
+            : ""),
+        prompt: spec.task,
+        tools: { ...standard, ...spec.tools?.(ctx) },
         stopWhen: [stepCountIs(opts.maxSteps ?? 30), hasToolCall("finish")],
       });
       // Don't trust the agent's word: ask Notte whether the final page confirms it.
-      const { probability } = await notte().sessions.check(sessionId, { question: chore.successCheck });
+      const { probability } = await notte().sessions.check(sessionId, { question: spec.successCheck });
       const verified = probability >= 0.5;
       // The page check is the source of truth. A model that pays but forgets to call finish still succeeded;
       // a model that claims success on a page that doesn't confirm it did not.
@@ -67,8 +109,17 @@ export async function runChore(choreId: string, opts: RunOptions = {}): Promise<
   });
 
   const done = read().runs.find((r) => r.id === run.id)!;
-  await notify(`${done.status === "succeeded" ? "Done" : "Failed"}: ${chore.title}. ${done.summary ?? done.error ?? ""}`);
-  await learnFromRun(done).catch((e) => console.error("[learn]", e instanceof Error ? e.message : e));
+  if (announce) await notify(`${done.status === "succeeded" ? "Done" : "Failed"}: ${spec.title}. ${done.summary ?? done.error ?? ""}`);
+  await learnFromRun(done, spec.task).catch((e) => console.error("[learn]", e instanceof Error ? e.message : e));
   await flushTraces();
-  return read().runs.find((r) => r.id === run.id)!;
+  return { run: read().runs.find((r) => r.id === run.id)!, ctx: ctx ?? { runId: run.id, sessionId: "", elements: new Map() } };
+}
+
+export async function runChore(choreId: string, opts: RunOptions = {}): Promise<Run> {
+  const chore = getChore(choreId);
+  const { run } = await runTask(
+    { key: chore.id, title: chore.title, startUrl: chore.startUrl, task: chore.task, successCheck: chore.successCheck },
+    opts,
+  );
+  return run;
 }

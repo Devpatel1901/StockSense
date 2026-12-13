@@ -5,10 +5,15 @@ export type PaymentRequest = { payee: string; amountUsd: number };
 export type Decision = { ok: true } | { ok: false; reason: string };
 
 /** Labels that commit money or irreversible account changes. Clicking one needs an approved request. */
-const SENSITIVE = /\b(pay|payment|send|submit|confirm|place order|purchase|buy|checkout|transfer|authori[sz]e|cancel|unsubscribe|terminate|dispute|delete|close account)\b/i;
+const SENSITIVE = /\b(pay|payment|send|submit|confirm|place (your )?order|purchase|buy|checkout|transfer|authori[sz]e|cancel|unsubscribe|terminate|dispute|delete|close account)\b/i;
 
-/** Menu/nav labels that contain those words but only open a page. Extend for your target site. */
-const NAVIGATION = /^(bill ?pay|pay bills|payments?|payment history|billing|transfer funds|transfers|disputes|subscriptions?)$/i;
+/**
+ * Menu/nav labels that contain those words but only open a page. Extend for your target site.
+ * Checkout steps must be here: one approval allows one commit click, and "Proceed to checkout" or
+ * "Continue to payment" would otherwise use it up before the agent reaches "Place order" / "Pay with ...".
+ */
+const NAVIGATION =
+  /^(bill ?pay|pay bills|payments?|payment history|billing|transfer funds|transfers|disputes|subscriptions?|((proceed|continue|go) to )?(checkout|payment|review)|(view|go to) cart|cart|back to review)$/i;
 
 export function isSensitiveLabel(label: string): boolean {
   const l = label.trim();

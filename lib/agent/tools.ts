@@ -7,7 +7,7 @@ import { tool } from "ai";
 import { z } from "zod";
 import { notte } from "../notte";
 import { observe as traced } from "../tracing";
-import { update, now } from "../store";
+import { update, now, type Cart } from "../store";
 import { isSensitiveLabel, pageMismatch } from "../trust/policy";
 import { consumeApproval, requestApproval } from "../trust/approvals";
 import { latestInboundEmails } from "../adapters/primitive";
@@ -18,6 +18,21 @@ export type ToolCtx = {
   sessionId: string;
   elements: Map<string, Element>;
   finished?: { success: boolean; summary: string };
+  /**
+   * Set when the human approved an exact payment before the run started (a restock order's "yes").
+   * The gate then also checks this payee and amount are on the page before the commit click goes through.
+   */
+  expectedPayment?: { payee: string; amountUsd: number };
+  /** URL of the page `elements` were read from. When the browser moves on, those targets are stale. */
+  url?: string;
+  /** Fingerprint of that page (see PAGE_FINGERPRINT): catches steps that change the page but not the URL. */
+  page?: string;
+  /** What shopping runs report back (see lib/shop/tools.ts). */
+  cart?: Cart;
+  /** Order number or payment reference, if the confirmation page shows one. */
+  confirmation?: string;
+  /** The confirmation message itself, e.g. "Order confirmed" or "Payment sent". */
+  confirmationText?: string;
 };
 
 const truncate = (s: string, n: number) => (s.length > n ? `${s.slice(0, n)}\n...[truncated]` : s);
@@ -30,7 +45,7 @@ function log(ctx: ToolCtx, name: string, input: unknown, output: unknown, blocke
 }
 
 /** Wrap a tool body: traced span + step log. */
-function step<I, O>(ctx: ToolCtx, name: string, fn: (input: I) => Promise<O>) {
+export function step<I, O>(ctx: ToolCtx, name: string, fn: (input: I) => Promise<O>) {
   return async (input: I) => {
     const out = await traced({ name: `tool.${name}`, type: "tool" }, async (i: I) => {
       try {
@@ -56,7 +71,10 @@ export const LIST_FIELDS = `(() => {
     .filter((e) => e.getClientRects().length).slice(0, 60).map((e) => {
       const tag = e.tagName.toLowerCase(), type = (e.getAttribute('type') || '').toLowerCase();
       const isBtn = tag === 'button' || type === 'button' || type === 'submit' || e.getAttribute('role') === 'button';
-      const selector = e.id ? '#' + CSS.escape(e.id) : e.name ? tag + '[name=' + q(e.name) + ']' : isBtn && e.value ? tag + '[value=' + q(e.value) + ']' : path(e);
+      // A short selector only if it is unique: shops repeat name="qty" on every product, and an ambiguous
+      // selector either fails (strict mode) or makes the agent guess positions and hit the wrong product.
+      const short = e.id ? '#' + CSS.escape(e.id) : e.name ? tag + '[name=' + q(e.name) + ']' : isBtn && e.value ? tag + '[value=' + q(e.value) + ']' : '';
+      const selector = short && document.querySelectorAll(short).length === 1 ? short : path(e);
       const label = (e.getAttribute('aria-label') || (e.labels && e.labels[0] && e.labels[0].innerText) || e.placeholder
         || (isBtn ? e.value || e.innerText : '') || (e.closest('tr,li,p,div') || e).innerText.split('\\n')[0] || e.name || '').trim();
       const value = tag === 'select' ? 'options: ' + [...e.options].map((o) => o.text).slice(0, 8).join(' | ') : type === 'password' ? '' : String(e.value || '');
@@ -71,6 +89,8 @@ async function refreshElements(ctx: ToolCtx) {
   const js = await n.execute(ctx.sessionId, { type: "evaluate_js", code: LIST_FIELDS }).catch((e) => ({ success: false, message: String(e), data: undefined }));
   if (!js.success) console.warn(`[observe] form field scan failed: ${js.message?.slice(0, 200)}`);
   ctx.elements.clear();
+  ctx.url = obs.metadata?.url ?? ctx.url;
+  ctx.page = await evalText(ctx.sessionId, PAGE_FINGERPRINT);
   for (const a of (obs.space?.interaction_actions ?? []) as Array<Record<string, string>>) {
     const label = a.text_label || a.accessible_name || a.description || "";
     ctx.elements.set(a.id, { id: a.id, type: a.type, label: label.replace(/\s+/g, " ").slice(0, 120) });
@@ -87,6 +107,44 @@ async function refreshElements(ctx: ToolCtx) {
 /** Notte element id (e.g. "B1") or CSS selector -> execute() target. */
 const target = (ref: string) => (/^[A-Z]{1,2}\d+$/.test(ref) ? { id: ref } : { selector: ref });
 
+/** Result of a small script run in the page. Notte returns it as text; strip JSON string quotes. */
+async function evalText(sessionId: string, code: string): Promise<string | undefined> {
+  const r = await notte().sessions.execute(sessionId, { type: "evaluate_js", code }).catch(() => undefined);
+  const raw = (r?.data as { markdown?: string } | undefined)?.markdown;
+  return raw === undefined ? undefined : String(raw).replace(/^"|"$/g, "");
+}
+
+/**
+ * URL + main heading + number of controls. Single-page stores move through checkout steps, open dialogs
+ * and drop removed items without changing the URL; this changes when they do. A quantity going up doesn't.
+ */
+const PAGE_FINGERPRINT = `[location.href, (document.querySelector("[role=dialog] h1,[role=dialog] h2,h1")?.innerText ?? "").trim().slice(0, 80), document.querySelectorAll("a[href],button,input,select,textarea").length].join(" | ")`;
+
+/**
+ * After a click: if it took the browser to another page (a shop's "Add to cart" often opens the cart),
+ * or to the next step of the same page, the targets from the last observe are gone. Forget them and tell
+ * the agent, so it observes again instead of firing stale selectors that each wait out a 15 s timeout.
+ */
+async function afterAction<T extends object>(ctx: ToolCtx, result: T) {
+  const page = await evalText(ctx.sessionId, PAGE_FINGERPRINT);
+  if (!page || page === ctx.page) return result;
+  const url = page.split(" | ")[0];
+  const moved = url !== ctx.url;
+  ctx.page = page;
+  ctx.url = url;
+  ctx.elements.clear();
+  return { ...result, ...(moved ? { navigatedTo: url } : {}), note: "The page changed. Call observe before using any target." };
+}
+
+/** Refuse at once a target that isn't on the current page, instead of letting Notte wait 15 s for it. */
+async function missingTarget(ctx: ToolCtx, ref: string) {
+  const gone = { success: false, message: `"${ref}" is not on the current page. Call observe and use a target from it.` };
+  if (/^[A-Z]{1,2}\d+$/.test(ref)) return ctx.elements.has(ref) ? undefined : gone;
+  const found = await evalText(ctx.sessionId, `!!document.querySelector(${JSON.stringify(ref)})`);
+  // Notte returns booleans as "True"/"False". Fail open if the check didn't run: Notte still times out on a missing element.
+  return found?.toLowerCase() === "false" ? gone : undefined;
+}
+
 /** Label of the element a click would hit. undefined = we could not tell (treated as sensitive). */
 async function labelFor(ctx: ToolCtx, ref: string): Promise<string | undefined> {
   if (!ctx.elements.has(ref)) await refreshElements(ctx);
@@ -101,12 +159,28 @@ async function labelFor(ctx: ToolCtx, ref: string): Promise<string | undefined> 
   return raw && raw !== "null" ? raw.replace(/^"|"$/g, "") : undefined;
 }
 
+/** Visible text of the page plus the values typed into its form fields: what the human would see. */
+export async function pageText(sessionId: string): Promise<string> {
+  const r = await notte().sessions.execute(sessionId, {
+    type: "evaluate_js",
+    code: `(() => document.body.innerText + "\\n" + [...document.querySelectorAll("input,select,textarea")].map((e) => e.tagName === "SELECT" ? e.options[e.selectedIndex]?.text : e.value).join("\\n"))()`,
+  });
+  return String((r.data as { markdown?: string } | undefined)?.markdown ?? "");
+}
+
 /** Block commit clicks without an approval. Fails closed: unknown targets are refused, without using up the approval. */
 async function gate(ctx: ToolCtx, ref: string, operation: string) {
   const label = await labelFor(ctx, ref);
   if (label === undefined)
     return { blocked: true, message: `No element matches "${ref}". Use an id or selector exactly as listed by observe.` };
   if (operation !== "PRESS_ENTER" && !isSensitiveLabel(label)) return undefined;
+  if (ctx.expectedPayment) {
+    // Pre-approved run: the approval covers one exact total. Refuse if the page shows anything else.
+    const { payee, amountUsd } = ctx.expectedPayment;
+    const mismatch = pageMismatch(await pageText(ctx.sessionId), payee, amountUsd);
+    if (mismatch)
+      return { blocked: true, message: `${mismatch} The human approved $${amountUsd.toFixed(2)} at ${payee}. Do not commit; finish with success=false.` };
+  }
   if (consumeApproval(ctx.runId)) return undefined;
   return {
     blocked: true,
@@ -139,7 +213,7 @@ export function buildTools(ctx: ToolCtx) {
       inputSchema: z.object({ url: z.string().url() }),
       execute: step(ctx, "goto", async ({ url }: { url: string }) => {
         const r = await n().execute(ctx.sessionId, { type: "goto", url });
-        return { success: r.success, message: r.message };
+        return afterAction(ctx, { success: r.success, message: r.message });
       }),
     }),
 
@@ -147,6 +221,8 @@ export function buildTools(ctx: ToolCtx) {
       description: "Type a value into an input. target = element id or CSS selector from observe.",
       inputSchema: z.object({ target: z.string(), value: z.string() }),
       execute: step(ctx, "fill", async ({ target: ref, value }: { target: string; value: string }) => {
+        const missing = await missingTarget(ctx, ref);
+        if (missing) return missing;
         const r = await n().execute(ctx.sessionId, { type: "fill", ...target(ref), value });
         return { success: r.success, message: r.message };
       }),
@@ -156,19 +232,24 @@ export function buildTools(ctx: ToolCtx) {
       description: "Choose a dropdown option by its visible text. target = element id or CSS selector from observe.",
       inputSchema: z.object({ target: z.string(), option: z.string() }),
       execute: step(ctx, "select", async ({ target: ref, option }: { target: string; option: string }) => {
+        const missing = await missingTarget(ctx, ref);
+        if (missing) return missing;
         const r = await n().execute(ctx.sessionId, { type: "select_dropdown_option", ...target(ref), value: option });
         return { success: r.success, message: r.message };
       }),
     }),
 
     click: tool({
-      description: "Click an element. target = element id or CSS selector from observe. Payment/submit/cancel buttons need request_approval first.",
+      description:
+        "Click an element. target = element id or CSS selector from observe. If the click opens another page, the result says so: observe again. Payment/submit/cancel buttons need request_approval first.",
       inputSchema: z.object({ target: z.string() }),
       execute: step(ctx, "click", async ({ target: ref }: { target: string }) => {
+        const missing = await missingTarget(ctx, ref);
+        if (missing) return missing;
         const blocked = await gate(ctx, ref, "CLICK");
         if (blocked) return blocked;
         const r = await n().execute(ctx.sessionId, { type: "click", ...target(ref) });
-        return { success: r.success, message: r.message };
+        return afterAction(ctx, { success: r.success, message: r.message });
       }),
     }),
 
@@ -184,7 +265,7 @@ export function buildTools(ctx: ToolCtx) {
         }
         if (!plan.action) return { success: false, message: plan.message ?? "Notte found nothing to do." };
         const r = await n().execute(ctx.sessionId, plan.action as never);
-        return { success: r.success, message: r.message };
+        return afterAction(ctx, { success: r.success, message: r.message });
       }),
     }),
 
@@ -199,12 +280,7 @@ export function buildTools(ctx: ToolCtx) {
       }),
       execute: step(ctx, "request_approval", async (input: { action: string; payee: string; amountUsd: number; reason: string }) => {
         // Cross-check the claim against what is actually on the page (text + form values) before bothering the human.
-        const r = await n().execute(ctx.sessionId, {
-          type: "evaluate_js",
-          code: `(() => document.body.innerText + "\\n" + [...document.querySelectorAll("input,select,textarea")].map((e) => e.tagName === "SELECT" ? e.options[e.selectedIndex]?.text : e.value).join("\\n"))()`,
-        });
-        const onPage = String((r.data as { markdown?: string } | undefined)?.markdown ?? "");
-        const mismatch = pageMismatch(onPage, input.payee, input.amountUsd);
+        const mismatch = pageMismatch(await pageText(ctx.sessionId), input.payee, input.amountUsd);
         if (mismatch) return { approved: false, status: "denied", reason: `${mismatch} Fix the form first.` };
         update((db) => {
           const r = db.runs.find((x) => x.id === ctx.runId);

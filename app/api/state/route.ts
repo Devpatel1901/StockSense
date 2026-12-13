@@ -12,6 +12,7 @@ export async function GET() {
     runs: db.runs.slice(-5).reverse().map(({ steps, ...r }) => ({ ...r, stepCount: steps.length })),
     lessons: db.lessons.slice(-8).reverse(),
     messages: db.messages.slice(-6).reverse(),
+    orders: db.orders.slice(-5).reverse(),
     limits: { maxPerPaymentUsd: config.trust.maxPerPaymentUsd, maxDailyUsd: config.trust.maxDailyUsd },
   });
 }

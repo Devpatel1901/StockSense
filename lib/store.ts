@@ -5,13 +5,21 @@ import path from "node:path";
 import crypto from "node:crypto";
 import { config } from "./config";
 
-export type User = { id: string; name: string; profileId?: string };
+export type User = {
+  id: string;
+  name: string;
+  profileId?: string;
+  /** One Notte profile per store, so a cart the store keeps in the browser survives from one run to the next. */
+  profiles?: Record<string, string>;
+};
 export type Site = { id: string; userId: string; name: string; loginUrl: string; connectedAt?: string };
 export type Step = { at: string; tool: string; input: unknown; output: unknown; blocked?: boolean };
 export type Run = {
   id: string;
   userId: string;
+  /** Chore id, or "shop.<phase>" for a restock order phase. Also the key lessons are stored under. */
   choreId: string;
+  orderId?: string;
   status: "running" | "waiting_approval" | "succeeded" | "failed";
   sessionId?: string;
   viewerUrl?: string;
@@ -36,6 +44,56 @@ export type Approval = {
   used?: boolean;
 };
 export type Lesson = { choreId: string; text: string; fromRunId: string; at: string };
+
+export type CartLine = { name: string; size?: string; qty: number; unitPrice: number; lineTotal: number };
+export type Cart = {
+  store: string;
+  storeId?: string;
+  lines: CartLine[];
+  subtotal?: number;
+  shipping?: number;
+  tax?: number;
+  /** What the store will charge, shipping and tax included when the page shows them. */
+  total: number;
+  notes?: string;
+};
+/** One store's answer to an order: the cart its build run reported, if any. */
+export type Quote = {
+  storeId: string;
+  store: string;
+  runId?: string;
+  cart?: Cart;
+  /** The run passed its final check: every requested item is in the cart. */
+  complete: boolean;
+  error?: string;
+};
+/**
+ * building → review ⇄ editing → placing → placed. cancelled and failed end an order.
+ * Each arrow out of building/editing/placing is one agent run (one Notte session, one trace).
+ */
+export type OrderStatus = "building" | "review" | "editing" | "placing" | "placed" | "cancelled" | "failed";
+export type Order = {
+  id: string;
+  userId: string;
+  /** What the user asked for, word for word. */
+  request: string;
+  /** Change requests, oldest first. The last one is what the current edit run is applying. */
+  edits: string[];
+  status: OrderStatus;
+  /** The store the order will be placed at, and its cart. */
+  storeId?: string;
+  cart?: Cart;
+  /** Every store's cart from the build, for the comparison. */
+  quotes?: Quote[];
+  /** Goes up by one every time the agent reports a new cart. An approval is for one version only. */
+  cartVersion: number;
+  approved?: { version: number; total: number; by: string; at: string };
+  runIds: string[];
+  confirmation?: string;
+  error?: string;
+  createdAt: string;
+  updatedAt: string;
+};
 /** Every message in or out of Photon / Primitive (or their mocks), so the UI can show the conversation. */
 export type Message = { id: string; channel: "photon" | "email" | "console"; direction: "in" | "out"; text: string; from?: string; at: string; mocked?: boolean };
 type DB = {
@@ -45,11 +103,19 @@ type DB = {
   approvals: Approval[];
   lessons: Lesson[];
   messages: Message[];
-  /** Where to send Photon updates. Captured from the first inbound message. */
-  photonSpace?: { spaceId: string; senderId?: string };
+  orders: Order[];
+  /** Where to send Photon updates: the last conversation an owner texted from. */
+  /** The Photon conversation the owner last texted from: replies and updates go there, sent as agentId. */
+  photonSpace?: { spaceId: string; agentId?: string; handle: string; platform: string };
+  /** Photon message ids already handled. Delivery is at-least-once, so retries must not start a second run. */
+  photonSeen?: string[];
+  /** The owner's latest email to the agent. Under Primitive's General sending, email can only go out as a reply to it. */
+  emailThread?: { emailId: string; from: string; subject: string; at: string };
+  /** Where the owner last talked to the agent. Updates by email only follow an email conversation. */
+  lastInbound?: "photon" | "email";
 };
 
-const empty = (): DB => ({ users: [], sites: [], runs: [], approvals: [], lessons: [], messages: [] });
+const empty = (): DB => ({ users: [], sites: [], runs: [], approvals: [], lessons: [], messages: [], orders: [] });
 const file = () => path.resolve(config.dataDir, "db.json");
 
 export function read(): DB {

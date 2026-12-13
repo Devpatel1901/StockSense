@@ -22,6 +22,15 @@ describe("sensitive buttons", () => {
   it.each(["Send Payment", "Pay now", "Confirm", "Cancel membership", "Submit dispute", "Place order"])("%s needs approval", (l) =>
     expect(isSensitiveLabel(l)).toBe(true));
   it.each(["Bill Pay", "Transfer Funds", "Payments", "Accounts Overview", "Payee Name", "Next", "Search"])("%s does not", (l) => expect(isSensitiveLabel(l)).toBe(false));
+  // Shopping: moving towards checkout is free; only the final commit needs the approval.
+  it.each(["Proceed to checkout", "Checkout", "Continue to checkout", "View cart", "Add to cart", "Remove", "Update"])("%s does not", (l) =>
+    expect(isSensitiveLabel(l)).toBe(false));
+  it.each(["Place order", "Place your order", "Buy now", "Complete purchase", "Confirm order"])("%s needs approval", (l) =>
+    expect(isSensitiveLabel(l)).toBe(true));
+  // Multi-step checkouts: the steps before payment must not use up the one approved click.
+  it.each(["Continue to payment", "Proceed to payment", "Continue to review", "Back to review", "Go to cart"])("%s does not", (l) =>
+    expect(isSensitiveLabel(l)).toBe(false));
+  it.each(["Pay with ParaBank", "Pay now", "Submit payment"])("%s needs approval", (l) => expect(isSensitiveLabel(l)).toBe(true));
 });
 
 describe("page cross-check", () => {

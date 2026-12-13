@@ -5,7 +5,7 @@ A personal agent that does a real chore in a real browser, asks you before it sp
 - **Notte** runs the browser: one profile per user, a live view you can take over from your phone, and agent sessions that reuse your login.
 - **smol machines** isolates the agent in a microVM. Your API keys never enter it.
 - **traceroot** traces every LLM call and browser action. The agent reads its own trace after each run and writes lessons for the next one.
-- **Photon** lets you message the agent and approve payments over iMessage, WhatsApp, Telegram or SMS.
+- **Photon** lets you message the agent and approve payments over iMessage or WhatsApp.
 - **Primitive** gives the agent its own email inbox.
 - **OpenAI** by default. Any provider plugs in with one env var.
 
@@ -92,6 +92,45 @@ scripts/                chore, connect, eval, doctor, e2e-notte (live test)
 smol/                   run.sh + README for the microVM
 ```
 
+## StockSense: restock orders over chat
+
+Text the agent what the household needs. It fills a cart at the store, sends the cart back for review, takes changes, and only buys after a plain "yes".
+
+```
+"paper towels and milk"  ──► build run at every store ──► 🔎 totals compared, cheapest cart (v1) sent to you
+"use Corner Market"      ──► (no run)                 ──► 🛒 that store's cart (v2)
+"make it 2 packs"        ──► edit run                 ──► 🛒 cart (v3) sent to you
+"yes"                    ──► place run                ──► ✅ order placed / payment sent
+```
+
+- **Every order is priced at every store.** Configure up to three (`STORE_*`, `STORE2_*`, `STORE3_*`). Build runs go in parallel and stop at the checkout review step, so the totals you compare include shipping and tax. The cheapest cart that has everything is picked; "use <store>" or "use B" switches.
+- **Each run is its own** Notte session and traceroot trace (`order.build`, `order.edit`, `order.place`), grouped by order id, with the store in its metadata. Nothing waits for you inside a browser session; your reply starts the next phase. Lessons are kept per phase and store (`shop.build:<store>`), since one store's checkout says little about another's. The learner sees the task's instructions and may not write a lesson that contradicts or cuts them short, or that names this order's products; in the prompt, lessons are hints and the task wins. (Without that, a run once learned "stop at the cart page" and the next build gave up.)
+- **Each store has its own Notte profile, saved after every run.** Some stores keep the cart and delivery details in the browser (localStorage), so the purchase run must find what the build run left. If the cart was lost anyway, the place run rebuilds it from the approved list; the pinned total still has to match.
+- **Approving is never left to the model.** Only a plain "yes" (or "ok", "go ahead"…) to a cart that is waiting places an order. The model only sorts other messages into a new order, a change, cancel, status or help ([`lib/inbound.ts`](lib/inbound.ts)).
+- **One approval, one cart.** "yes" pins the cart version and total and is checked against the spend limits. The place run gets a single-use approval for exactly that total, and the click gate refuses "Place order" / "Pay with …" if the page shows a different total or payee (`STORE_PAYEE`). Checkout steps like "Continue to payment" don't use the approval up. Build and edit runs can't request approvals at all.
+- **The agent's reports are checked against the page.** `report_cart` rejects a cart whose line totals or total aren't on the page; `report_order` rejects a confirmation message or order number that isn't on the confirmation page ([`lib/shop/tools.ts`](lib/shop/tools.ts)).
+- **Single-page stores** that change checkout steps without changing the URL are handled: after each click the tools compare a page fingerprint (URL, heading, number of controls) and tell the agent to observe again when it changed.
+- **Only owners can command it**: `PHOTON_OWNERS` for iMessage/WhatsApp, `PRIMITIVE_OWNERS` (default `NOTIFY_EMAIL`) for email. Everyone else is ignored.
+
+**Stand-in store.** Until your own mock store is ready, the app serves one at `/store` ([`app/store`](app/store/%5B%5B...path%5D%5D/route.ts), [`lib/standin/`](lib/standin/)): a server-side cart per test account, a fake checkout, and the traps from the write-up (a cheaper pack that costs more per unit, a look-alike product, an out-of-stock item, a free-shipping threshold, a cookie banner). Notte's browser runs in the cloud, so the store has to be public: run the app behind a tunnel and set `APP_URL` to it. To use your team's store, set `STORE_URL`, `STORE_NAME`, `STORE_PAYEE`, `STORE_USERNAME`, `STORE_PASSWORD`; add `STORE2_URL=standin` to compare it with the stand-in.
+
+Try it from the terminal while Photon is mocked:
+
+```bash
+npm run dev                  # terminal 1: app + stand-in store
+cloudflared tunnel --url http://localhost:3000   # terminal 2: then set APP_URL to the printed URL and restart terminal 1
+npm run chat                 # terminal 3: "2 bags of coffee and paper towels", then changes, "yes"
+```
+
+ngrok's free plan shows its own warning page to browsers, and the agent's browser would hit it on every run; cloudflared's quick tunnels don't.
+
+| Piece | File |
+| --- | --- |
+| Order record and messages | [`lib/shop/orders.ts`](lib/shop/orders.ts) |
+| Build / edit / place runs | [`lib/shop/phases.ts`](lib/shop/phases.ts) |
+| Router for every channel | [`lib/inbound.ts`](lib/inbound.ts) |
+| General run loop | `runTask` in [`lib/agent/run.ts`](lib/agent/run.ts) |
+
 ## Add your own chore
 
 Add an entry to [`lib/agent/chores.ts`](lib/agent/chores.ts): `loginUrl`, `startUrl`, the `task` in plain English, the expected `payment` (payee + amount), and a yes/no `successCheck`. `cancel-membership` and `dispute-charge` are there as templates: point them at a test site you control.
@@ -110,9 +149,12 @@ See [`.env.example`](.env.example). Required: `NOTTE_API_KEY`, `OPENAI_API_KEY`.
 | `APP_TOKEN` | Shared secret for the web app. Set it before you expose the app |
 | `NOTTE_VIEWPORT_*`, `NOTTE_PROXY_COUNTRY`, `NOTTE_PROXY_CITY` | Session viewport, sticky exit location |
 | `TRACEROOT_API_KEY`, `TRACEROOT_HOST_URL`, `TRACEROOT_GIT_REPO`, `TRACEROOT_GIT_REF` | Tracing |
-| `PHOTON_API_KEY`, `PHOTON_PROJECT_ID`, `PHOTON_WEBHOOK_SECRET`, `PHOTON_SPACE_ID` | Messaging. Empty = mock |
-| `PRIMITIVE_API_KEY`, `PRIMITIVE_WEBHOOK_SECRET`, `PRIMITIVE_FROM`, `NOTIFY_EMAIL` | Email. Empty = mock |
-| `APP_URL` | Public URL used in messages |
+| `PHOTON_PROJECT_ID`, `PHOTON_API_KEY`, `PHOTON_WEBHOOK_SECRET`, `PHOTON_OWNERS`, `PHOTON_MOCK` | Messaging (Photon beta). Empty = mock |
+| `PRIMITIVE_API_KEY`, `PRIMITIVE_WEBHOOK_SECRET`, `PRIMITIVE_FROM`, `NOTIFY_EMAIL`, `PRIMITIVE_OWNERS`, `PRIMITIVE_TRUSTED` | Email. Empty = mock |
+| `STORE_URL`, `STORE_NAME`, `STORE_PAYEE`, `STORE_USERNAME`, `STORE_PASSWORD` (and `STORE2_*`, `STORE3_*`) | The stores every order is compared across. A URL of `standin` is the stand-in store. Default: only the stand-in at `$APP_URL/store` |
+| `STANDIN_NAME`, `STANDIN_USERNAME`, `STANDIN_PASSWORD`, `STORE_TEST_TOKEN` | The stand-in store's name, test account and scoring token |
+| `DELIVERY_*` | Fake delivery details for checkout forms |
+| `APP_URL` | Public URL used in messages, and the stand-in store's address |
 
 ## Sponsors
 
@@ -134,13 +176,20 @@ Everything is in [`lib/notte.ts`](lib/notte.ts) and [`lib/agent/tools.ts`](lib/a
 
 [`lib/tracing.ts`](lib/tracing.ts): `TraceRoot.initialize()` plus AI SDK OpenTelemetry, so each run is one trace. The root `chore.<id>` span holds the model calls (`invoke_agent`, `chat`, `execute_tool`) and a `tool.<name>` span for each Notte call. The Notte session id and profile id are set as trace metadata. [`lib/agent/learn.ts`](lib/agent/learn.ts) fetches the trace back (`GET /api/v1/public/traces/{id}?fields=full`) and turns it into lessons. CLI: `npx -y traceroot-cli@latest traces get <trace_id>`. See also [traceroot + Notte](https://traceroot.ai/docs/integrations/notte) and [personal-agent-bench](https://github.com/traceroot-ai/personal-agent-bench).
 
-### Photon · [photon.codes](https://photon.codes) · [dashboard](https://app.beta.photon.codes)
+### Photon (beta) · [photon.codes](https://photon.codes/docs/beta) · [dashboard](https://app.beta.photon.codes)
 
-[`lib/adapters/photon.ts`](lib/adapters/photon.ts) sends updates and approval requests. [`app/api/photon/webhook`](app/api/photon/webhook/route.ts) receives `message.received` (Standard Webhooks signature checked). Text the agent `pay the electric bill`, `status`, or `yes <id>` / `no <id>`. Webhooks need a public URL: tunnel the app and set `APP_TOKEN`.
+[`app/api/photon/webhook`](app/api/photon/webhook/route.ts) receives Photon's `message.received` event ([webhook docs](https://photon.codes/docs/beta/message-delivery/webhook)): it checks the Standard Webhooks signature (`webhook-id`, `webhook-timestamp`, `webhook-signature`), ignores anyone not in `PHOTON_OWNERS`, drops retried deliveries by `webhook-id`, answers at once and does the work afterwards (Photon waits 20 s, then retries). [`lib/adapters/photon.ts`](lib/adapters/photon.ts) replies with `POST https://api.photon.codes/v1/projects/{id}/messages` into the conversation the owner last texted from.
+
+Setup:
+
+1. In the dashboard, add the number or Apple Account email you text from under **iMessage** (shared line). Photon assigns your agent a number. On a shared line **you text first**: the agent can only reply after your first message.
+2. Under **API keys**, copy the project id (`pho_prj_…`) and create a key (`pho_sk_…`, `project:read` + `project:write`). Put them in `.env` as `PHOTON_PROJECT_ID` and `PHOTON_API_KEY`, your handle in `PHOTON_OWNERS`, and remove `PHOTON_MOCK`.
+3. Start the app and a tunnel (`cloudflared tunnel --url http://localhost:3000`), then `npm run photon:webhook -- https://<tunnel>`. It creates the webhook destination, deletes the ones it made before, and saves the `whsec_…` signing secret to `.env`. Run it again whenever the tunnel URL changes.
+4. `npm run doctor`, then text "status" to the agent's number.
 
 ### Primitive · [primitive.dev](https://primitive.dev)
 
-[`lib/adapters/primitive.ts`](lib/adapters/primitive.ts) emails you updates from the agent's own address. [`app/api/primitive/webhook`](app/api/primitive/webhook/route.ts) stores inbound mail (signature checked). The agent reads it with `check_inbox`, for receipts and one-time codes, and a reply of `yes <id>` approves a payment.
+[`lib/adapters/primitive.ts`](lib/adapters/primitive.ts) emails you updates from the agent's own address. [`app/api/primitive/webhook`](app/api/primitive/webhook/route.ts) stores all inbound mail (signature checked); the agent reads it with `check_inbox`, for receipts and one-time codes. Mail from an owner (`PRIMITIVE_OWNERS`, default `NOTIFY_EMAIL`) is also a command, with quoted reply text stripped: a new order, a change, "yes", "cancel", "status", or `yes <id>` for a chore's payment. The answer goes back by email, as a real reply in your thread (`POST /v1/emails/{id}/reply`). New Primitive organizations are in **General sending**, which only allows one-to-one replies to mail you received: so order updates go by email only while your last message to the agent was an email (as replies in that thread), and orders started on iMessage get updates there only. Once Primitive support moves you to Trusted sending, set `PRIMITIVE_TRUSTED=1` to let the agent start new emails. A From header can be forged, so keep spend limits tight.
 
 ### OpenAI
 
@@ -167,7 +216,7 @@ Verified live on Dec 13, 2026, against production APIs:
 - **traceroot wiring**: spans export over OTLP with the expected names (`chore.*`, `tool.*`, `invoke_agent`, `chat`, `execute_tool`), checked against a local collector. **Not run against app.traceroot.ai** (no key).
 - **LLM**: runs used `openai/gpt-5.4-mini` through OpenRouter (`LLM_BASE_URL`). The direct OpenAI path is the AI SDK default, but we didn't run it live because our key had no credits.
 
-Written from docs, **not run live**: **Photon** and **Primitive**, which are mocked without keys. Their webhook signature checks are unit tested.
+Written from docs, **not run live**: **Photon** and **Primitive**, which are mocked without keys. Their webhook signature checks are unit tested; Photon's against the Standard Webhooks test vector.
 
 ## Known limitations
 
